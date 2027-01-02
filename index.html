@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ASCII Eyes</title>
+    <link rel="stylesheet" href="https://pyscript.net/releases/2026.7.2/core.css" />
+    <script type="module" src="https://pyscript.net/releases/2026.7.2/core.js"></script>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+        html, body {
+            width: 100vw;
+            height: 100vh;
+            background-color: #050505;
+            color: #f0f0f0;
+            font-family: Consolas, Courier, monospace;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+        }
+        #start-btn {
+            padding: 14px 28px;
+            font-size: 16px;
+            font-family: inherit;
+            font-weight: bold;
+            background: #f0f0f0;
+            color: #050505;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            z-index: 10;
+            transition: opacity 0.2s;
+        }
+        #start-btn:disabled {
+            opacity: 0.5;
+            cursor: wait;
+        }
+        #status {
+            margin-top: 12px;
+            font-size: 14px;
+            color: #aaaaaa;
+            z-index: 10;
+        }
+        #ascii-canvas {
+            display: none;
+            width: 90vw;
+            height: 90vh;
+            object-fit: contain;
+        }
+    </style>
+</head>
+<body>
+
+    <button id="start-btn" disabled>Loading Python Runtime...</button>
+    <div id="status">Downloading PyScript & NumPy (takes ~3-5 seconds)...</div>
+
+    <video id="src-video" src="eyes.mp4" preload="auto" loop playsinline style="display:none;"></video>
+    <canvas id="sampler-canvas" style="display:none;"></canvas>
+    <canvas id="ascii-canvas"></canvas>
+
+    <script type="py" config='{"packages":["numpy"]}'>
+        import asyncio
+        import random
+        import numpy as np
+        from js import document, window
+        from pyodide.ffi import create_proxy
+
+        COLS = 160
+        CELL_W = 8
+        CELL_H = 12
+        FONT_SIZE = 12
+        INTRO_DURATION = 2.5
+        ASCII_CHARS = " .:-=+*#%@"
+
+        video = document.getElementById("src-video")
+        sampler = document.getElementById("sampler-canvas")
+        sampler_ctx = sampler.getContext("2d", {"willReadFrequently": True})
+        canvas = document.getElementById("ascii-canvas")
+        ctx = canvas.getContext("2d")
+        btn = document.getElementById("start-btn")
+        status = document.getElementById("status")
+
+        rows = 0
+        particles = []
+        lo = 0.0
+        hi = 255.0
+        is_running = False
+        start_time = 0.0
+
+        def get_brightness_grid():
+            sampler_ctx.drawImage(video, 0, 0, COLS, rows)
+            img_data = sampler_ctx.getImageData(0, 0, COLS, rows).data
+            arr = np.asarray(img_data, dtype=np.float32).reshape((rows, COLS, 4))
+            gray = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            return gray
+
+        def render_loop(timestamp):
+            global start_time
+            if not is_running:
+                return
+
+            if start_time == 0.0:
+                start_time = timestamp
+            elapsed = (timestamp - start_time) / 1000.0
+
+            ctx.fillStyle = "#050505"
+            ctx.fillRect(0, 0, canvas.width, canvas.height)
+            ctx.fillStyle = "#f0f0f0"
+            ctx.font = f"bold {FONT_SIZE}px Consolas, Courier, monospace"
+            ctx.textBaseline = "top"
+
+            if elapsed < INTRO_DURATION:
+                t = min(elapsed / INTRO_DURATION, 1.0)
+                ease = 1.0 - (1.0 - t) ** 3
+                for sx, sy, tx, ty, char in particles:
+                    x = sx + (tx - sx) * ease
+                    y = sy + (ty - sy) * ease
+                    ctx.fillText(char, x, y)
+            else:
+                gray = get_brightness_grid()
+                normalized = np.clip((gray - lo) / (hi - lo), 0.0, 1.0)
+                indices = (normalized * (len(ASCII_CHARS) - 1)).astype(np.int32)
+
+                for r in range(rows):
+                    y = r * CELL_H
+                    row_idx = indices[r]
+                    for c in range(COLS):
+                        idx = row_idx[c]
+                        if idx > 0:
+                            ctx.fillText(ASCII_CHARS[idx], c * CELL_W, y)
+
+            window.requestAnimationFrame(render_proxy)
+
+        render_proxy = create_proxy(render_loop)
+
+        async def start_experience(event):
+            global rows, particles, lo, hi, is_running
+            btn.disabled = True
+            status.innerText = "Loading video metadata..."
+
+            if video.error:
+                status.innerText = f"Video Error (Code {video.error.code}): Check if eyes.mp4 is in the same folder."
+                return
+
+            if video.readyState < 2:
+                video.load()
+                waited = 0.0
+                while video.readyState < 2:
+                    if video.error:
+                        status.innerText = f"Video Error (Code {video.error.code}): Could not load eyes.mp4."
+                        return
+                    if waited > 15.0:
+                        status.innerText = "Timeout: Could not find eyes.mp4 or unsupported codec."
+                        return
+                    await asyncio.sleep(0.2)
+                    waited += 0.2
+
+            vw = video.videoWidth
+            vh = video.videoHeight
+            aspect_ratio = vh / vw
+            rows = int(aspect_ratio * COLS * (CELL_W / CELL_H))
+
+            win_w = COLS * CELL_W
+            win_h = rows * CELL_H
+
+            sampler.width = COLS
+            sampler.height = rows
+            canvas.width = win_w
+            canvas.height = win_h
+
+            first_gray = get_brightness_grid()
+            lo, hi = float(np.percentile(first_gray, 5)), float(np.percentile(first_gray, 95))
+            if hi - lo < 1e-5:
+                hi = lo + 1.0
+
+            normalized = np.clip((first_gray - lo) / (hi - lo), 0.0, 1.0)
+            first_indices = (normalized * (len(ASCII_CHARS) - 1)).astype(np.int32)
+
+            particles = []
+            for r in range(rows):
+                for c in range(COLS):
+                    char_idx = int(first_indices[r, c])
+                    if char_idx == 0:
+                        continue
+                    tx = c * CELL_W
+                    ty = r * CELL_H
+                    sx = random.randint(-50, win_w + 50)
+                    sy = random.randint(-50, win_h + 50)
+                    particles.append((sx, sy, tx, ty, ASCII_CHARS[char_idx]))
+
+            btn.style.display = "none"
+            status.style.display = "none"
+            canvas.style.display = "block"
+
+            video.muted = False
+            video.currentTime = 0
+            await video.play()
+
+            is_running = True
+            window.requestAnimationFrame(render_proxy)
+
+        btn.innerText = "Start ASCII Eyes"
+        btn.disabled = False
+        status.innerText = "Ready! Click to play."
+        btn.addEventListener("click", create_proxy(start_experience))
+    </script>
+</body>
+</html>
